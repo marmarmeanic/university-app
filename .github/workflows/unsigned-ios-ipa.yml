@@ -1,0 +1,87 @@
+name: Unsigned iOS IPA
+
+on:
+  push:
+    branches:
+      - codex/ios-ipa
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unsigned-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Select Xcode
+        run: |
+          test -d /Applications/Xcode_26.3.app/Contents/Developer
+          echo 'DEVELOPER_DIR=/Applications/Xcode_26.3.app/Contents/Developer' >> "$GITHUB_ENV"
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          channel: stable
+          flutter-version-file: .fvmrc
+          cache: true
+
+      - name: Recover public client settings from pinned upstream release
+        run: |
+          curl --fail --location --retry 3 \
+            --output "$RUNNER_TEMP/upstream.apk" \
+            'https://github.com/0niel/university-app/releases/download/v5.4.2-beta.1015001/university-app-5.4.2%2B1015001.apk'
+          python3 tool/extract_release_client_config.py \
+            "$RUNNER_TEMP/upstream.apk" "$RUNNER_TEMP/client.json"
+
+      - name: Install dependencies and generate code
+        run: |
+          flutter pub get
+          dart run build_runner build
+
+      - name: Build unsigned application for physical iPhones
+        run: |
+          flutter build ios --release --no-codesign \
+            --target lib/main/main_production.dart \
+            --dart-define-from-file="$RUNNER_TEMP/client.json"
+
+      - name: Package and verify IPA
+        run: |
+          mkdir -p build/unsigned-ipa/Payload
+          ditto build/ios/iphoneos/Runner.app build/unsigned-ipa/Payload/Runner.app
+          /usr/libexec/PlistBuddy -c 'Print CFBundleIdentifier' build/unsigned-ipa/Payload/Runner.app/Info.plist
+          file build/unsigned-ipa/Payload/Runner.app/Runner
+          cd build/unsigned-ipa
+          ditto -c -k --sequesterRsrc --keepParent Payload university-app-unsigned.ipa
+          unzip -t university-app-unsigned.ipa > /dev/null
+          shasum -a 256 university-app-unsigned.ipa > SHA256SUMS
+          {
+            echo 'Unsigned iOS IPA for personal sideloading'
+            echo 'Sign with AltStore or Sideloadly before installation.'
+            echo 'Built from the public source with the default provider.'
+            echo 'Private university modules and Firebase push notifications are unavailable.'
+            echo 'App Groups / widgets / NFC may require additional signing entitlements.'
+            echo "Source commit: $GITHUB_SHA"
+            echo 'Public client settings: verified upstream Android release v5.4.2-beta.1015001.'
+          } > README.txt
+          cat README.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: university-app-unsigned-ios
+          path: |
+            build/unsigned-ipa/university-app-unsigned.ipa
+            build/unsigned-ipa/SHA256SUMS
+            build/unsigned-ipa/README.txt
+          if-no-files-found: error
+          retention-days: 14
